@@ -1,0 +1,433 @@
+#!/system/bin/sh
+# Exynos 7870 Universal Safe Repartitioner v2.0
+# Pure-shell recovery installer (Android 12.1+ & legacy TWRP compatible)
+# No bundled PIE/Android-28 linker64 binary; uses recovery's own sgdisk.
+
+set -u
+
+API_VER="${1:-3}"
+OUTFD="${2:-}"
+ZIPFILE="${3:-}"
+
+ui_print() {
+    if [ -n "$OUTFD" ] && [ -e "/proc/self/fd/$OUTFD" ]; then
+        echo "ui_print $1" >&"$OUTFD"
+        echo "ui_print" >&"$OUTFD"
+    else
+        echo "$1"
+    fi
+}
+
+abort() {
+    ui_print " "
+    ui_print "[ERROR] $1"
+    ui_print "Aborting safely. If GPT was not modified, your device is untouched."
+    exit 1
+}
+
+set_progress() {
+    if [ -n "$OUTFD" ] && [ -e "/proc/self/fd/$OUTFD" ]; then
+        echo "set_progress $1" >&"$OUTFD"
+    fi
+}
+
+# Fallback to /sbin/sh path awareness without hard-failing
+[ "${REPART_ALLOW_MOCK:-0}" = "1" ] || PATH="/system/bin:/system/xbin:/sbin:/vendor/bin:$PATH"
+export PATH
+
+ui_print "========================================="
+ui_print " Exynos 7870 Safe Repartitioner v2.0"
+ui_print " (Exynos7870-Revived-Beta)"
+ui_print "========================================="
+set_progress 0.05
+
+# 1. Locate recovery's own sgdisk (no mismatched /sbin/linker64 binary)
+SGDISK="$(command -v sgdisk 2>/dev/null || true)"
+[ -n "$SGDISK" ] || [ ! -x /system/bin/sgdisk ] || SGDISK=/system/bin/sgdisk
+[ -n "$SGDISK" ] || [ ! -x /sbin/sgdisk ] || SGDISK=/sbin/sgdisk
+[ -n "$SGDISK" ] || abort "Recovery sgdisk binary not found!"
+"$SGDISK" --version >/dev/null 2>&1 || abort "Found sgdisk ($SGDISK) failed to execute!"
+ui_print "- Using sgdisk: $SGDISK"
+TMP_DIR="${REPART_TMP:-/tmp}"
+[ -d "$TMP_DIR" ] && [ -w "$TMP_DIR" ] || TMP_DIR="${TMPDIR:-.}"
+
+# 2. Verify SoC block path & supported device (all 19 Exynos 7870 devices)
+DISK="${REPART_DISK:-/dev/block/mmcblk0}"
+BY_NAME="${REPART_BY_NAME:-/dev/block/platform/13540000.dwmmc0/by-name}"
+[ -e "$DISK" ] || [ "${REPART_ALLOW_MOCK:-0}" = "1" ] || abort "Block device $DISK not found!"
+[ -d "$BY_NAME" ] || [ "${REPART_ALLOW_MOCK:-0}" = "1" ] || abort "Exynos 7870 path $BY_NAME not found!"
+
+GETPROP="$(command -v getprop 2>/dev/null || true)"
+BL=""
+DEV=""
+PROD=""
+if [ -n "$GETPROP" ]; then
+    BL="$($GETPROP ro.boot.bootloader 2>/dev/null || true)"
+    DEV="$($GETPROP ro.product.device 2>/dev/null || true)"
+    PROD="$($GETPROP ro.build.product 2>/dev/null || true)"
+fi
+MATCH_STR="$(printf '%s %s %s' "$BL" "$DEV" "$PROD" | tr '[:lower:]' '[:upper:]')"
+
+SUPPORTED=0
+for pat in \
+    A260 A2CORELTE \
+    A310 A3XPREMIUMLTE \
+    A320 A3Y17LTE \
+    A600 A6LTE \
+    T395 GTACTIVE2LTE \
+    P585 GTANOTEXLLTE \
+    P580 GTANOTEXLWIFI \
+    T583 GTAXLADWIFI \
+    T585 GTAXLLTE \
+    T580 GTAXLWIFI \
+    J530 J5Y17LTE \
+    J600 J6LTE \
+    J737 J7TOPLTE \
+    J701 J7VELTE \
+    J710 J7XELTE \
+    J730 J7Y17LTE \
+    M105 M10LTE \
+    G610 ON7XELTE \
+    G611 ON7XREFLTE; do
+    case "$MATCH_STR" in
+        *"$pat"*) SUPPORTED=1; break ;;
+    esac
+done
+[ "$SUPPORTED" -eq 1 ] || abort "Unsupported device: BL='$BL' DEV='$DEV' PROD='$PROD'"
+ui_print "- Device verified: ${DEV:-$BL}"
+
+# 3. Inspect current GPT before unmounting or modifying anything
+set_progress 0.15
+GPT_OUT="$("$SGDISK" --print "$DISK" 2>&1)" || abort "sgdisk --print failed: $GPT_OUT"
+printf '%s\n' "$GPT_OUT" > $TMP_DIR/repart_gpt_before.txt
+
+# Extract logical sector size and total/usable sectors
+SEC_SIZE="$(printf '%s\n' "$GPT_OUT" | awk '/Sector size \(logical\):|Logical sector size:/ {for(i=1;i<=NF;i++) if($i~/^[0-9]+$/){print $i; exit}}')"
+[ -n "$SEC_SIZE" ] || abort "Could not parse logical sector size from sgdisk output!"
+
+TOTAL_SECTORS="$(printf '%s\n' "$GPT_OUT" | awk '/^Disk .* sectors/ {for(i=2;i<=NF;i++) if($i ~ /^sectors/){v=$(i-1); gsub(/[^0-9]/,"",v); print v; exit}}')"
+LAST_USABLE="$(printf '%s\n' "$GPT_OUT" | awk '/last usable sector is/ {for(i=4;i<=NF;i++) if($(i-3)=="last" && $(i-2)=="usable" && $(i-1)=="sector" && $i=="is"){v=$(i+1); gsub(/[^0-9]/,"",v); print v; exit}}')"
+[ -n "$LAST_USABLE" ] || abort "Could not parse last usable sector from sgdisk output!"
+[ -n "$TOTAL_SECTORS" ] || TOTAL_SECTORS="$LAST_USABLE"
+
+# Calculate total disk size in MiB using integer math (avoid overflow on 32-bit sh)
+SECTORS_PER_MIB=$((1048576 / SEC_SIZE))
+[ "$SECTORS_PER_MIB" -gt 0 ] || abort "Invalid sector size: $SEC_SIZE"
+DISK_MIB=$((TOTAL_SECTORS / SECTORS_PER_MIB))
+ui_print "- Disk: ${DISK_MIB} MiB (sector=${SEC_SIZE}B, last_usable=${LAST_USABLE})"
+
+# 4. Load default sizes (auto-sized for 8 GB eMMC) + optional repart.conf override
+if [ "$DISK_MIB" -lt 10240 ]; then
+    SYSTEM_MIB=3072
+    ui_print "- Detected ~8 GB eMMC; defaulting SYSTEM_MIB=3072"
+else
+    SYSTEM_MIB=4096
+fi
+VENDOR_MIB=512
+CACHE_MIB=64
+ODM_MIB=128
+DROP_HIDDEN=1
+DRY_RUN=0
+MIN_DATA_MIB=1024
+
+ZIP_DIR=""
+[ -n "$ZIPFILE" ] && ZIP_DIR="$(dirname "$ZIPFILE")"
+for cfg in "$ZIP_DIR/repart.conf" /sdcard/repart.conf /tmp/repart.conf; do
+    if [ -n "$cfg" ] && [ -f "$cfg" ]; then
+        ui_print "- Loading config: $cfg"
+        # Safe key=value parser (never executes arbitrary shell code!)
+        while IFS='=' read -r k v; do
+            k="$(printf '%s' "$k" | tr -d ' \t\r')"
+            v="$(printf '%s' "$v" | tr -d ' \t\r')"
+            case "$k" in
+                ""|\#*) continue ;;
+                SYSTEM_MIB) case "$v" in ''|*[!0-9]*) abort "Invalid SYSTEM_MIB=$v" ;; *) SYSTEM_MIB="$v" ;; esac ;;
+                VENDOR_MIB) case "$v" in ''|*[!0-9]*) abort "Invalid VENDOR_MIB=$v" ;; *) VENDOR_MIB="$v" ;; esac ;;
+                CACHE_MIB)  case "$v" in ''|*[!0-9]*) abort "Invalid CACHE_MIB=$v" ;; *) CACHE_MIB="$v" ;; esac ;;
+                ODM_MIB)    case "$v" in ''|*[!0-9]*) abort "Invalid ODM_MIB=$v" ;; *) ODM_MIB="$v" ;; esac ;;
+                DROP_HIDDEN) case "$v" in 0|1) DROP_HIDDEN="$v" ;; *) abort "Invalid DROP_HIDDEN=$v" ;; esac ;;
+                DRY_RUN)     case "$v" in 0|1) DRY_RUN="$v" ;; *) abort "Invalid DRY_RUN=$v" ;; esac ;;
+                MIN_DATA_MIB) case "$v" in ''|*[!0-9]*) abort "Invalid MIN_DATA_MIB=$v" ;; *) MIN_DATA_MIB="$v" ;; esac ;;
+                *) ui_print "  (ignoring unknown config key: $k)" ;;
+            esac
+        done < "$cfg"
+        break
+    fi
+done
+
+ui_print "- Target: SYSTEM=${SYSTEM_MIB}M VENDOR=${VENDOR_MIB}M CACHE=${CACHE_MIB}M ODM=${ODM_MIB}M (DROP_HIDDEN=${DROP_HIDDEN}, DRY_RUN=${DRY_RUN})"
+
+# 5. Exact-column GPT table parse (no substring grep bugs, exact sector counts!)
+# sgdisk --print rows: Number Start End Size Unit Code Name...
+PARSED_FILE="$TMP_DIR/repart_parts.tsv"
+printf '%s\n' "$GPT_OUT" | awk '
+    $1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ && $3 ~ /^[0-9]+$/ && NF >= 7 {
+        num=$1; start=$2; end=$3; code=$6;
+        name="";
+        for(i=7;i<=NF;i++) name = (name=="" ? $i : name " " $i);
+        print num "\t" start "\t" end "\t" code "\t" name
+    }
+' > "$PARSED_FILE"
+
+[ -s "$PARSED_FILE" ] || abort "Failed to parse any GPT partition entries!"
+
+get_part_field() {
+    # $1 = exact name, $2 = field (1=num,2=start,3=end,4=code)
+    awk -F'\t' -v n="$1" -v f="$2" '$5 == n {print $f; c++} END {if(c>1) exit 2}' "$PARSED_FILE"
+}
+
+SYS_NUM="$(get_part_field SYSTEM 1)" || abort "Duplicate SYSTEM partition entries found!"
+SYS_START="$(get_part_field SYSTEM 2)" || abort "Duplicate SYSTEM partition entries!"
+SYS_CODE="$(get_part_field SYSTEM 4)" || abort "Duplicate SYSTEM partition entries!"
+CACHE_NUM="$(get_part_field CACHE 1)" || abort "Duplicate CACHE partition entries!"
+DATA_NUM="$(get_part_field USERDATA 1)" || abort "Duplicate USERDATA partition entries!"
+DATA_CODE="$(get_part_field USERDATA 4)" || abort "Duplicate USERDATA partition entries!"
+VENDOR_NUM="$(get_part_field VENDOR 1)" || abort "Duplicate VENDOR partition entries!"
+ODM_NUM="$(get_part_field ODM 1)" || abort "Duplicate ODM partition entries!"
+HIDDEN_NUM="$(get_part_field HIDDEN 1)" || abort "Duplicate HIDDEN partition entries!"
+
+[ -n "$SYS_NUM" ] && [ -n "$SYS_START" ] && [ -n "$SYS_CODE" ] || abort "SYSTEM partition not found!"
+[ -n "$CACHE_NUM" ] || abort "CACHE partition not found!"
+[ -n "$DATA_NUM" ] || abort "USERDATA partition not found!"
+[ -n "$DATA_CODE" ] || abort "USERDATA type code not found!"
+
+# Verify critical partitions sit strictly BEFORE SYSTEM
+for crit in BOOT RECOVERY EFS RADIO CPEFS PARAM BL1 BL2; do
+    cs="$(get_part_field "$crit" 2 || true)"
+    if [ -n "$cs" ] && [ "$cs" -ge "$SYS_START" ]; then
+        abort "Critical partition $crit starts at/after SYSTEM ($cs >= $SYS_START)! Refusing to touch GPT."
+    fi
+done
+
+# 6. Collect all partitions starting at/after SYSTEM_START & reject any unknown one
+TARGET_PARTS="$TMP_DIR/repart_targets.tsv"
+: > "$TARGET_PARTS"
+while IFS="$(printf '\t')" read -r num start end code name; do
+    [ "$start" -ge "$SYS_START" ] || continue
+    case "$name" in
+        SYSTEM|VENDOR|CACHE|ODM|HIDDEN|OMR|CP_DEBUG|NAD_FW|NAD_REFER|USERDATA)
+            printf '%s\t%s\t%s\t%s\t%s\n' "$num" "$start" "$end" "$code" "$name" >> "$TARGET_PARTS"
+            ;;
+        *)
+            abort "Unknown partition '$name' (#$num, start=$start) found at/after SYSTEM! Refusing to modify GPT."
+            ;;
+    esac
+done < "$PARSED_FILE"
+
+# Check contiguity: compute total sectors required for everything except USERDATA
+align_up() {
+    # $1 = sector, $2 = alignment
+    echo $(( (($1 + $2 - 1) / $2) * $2 ))
+}
+
+HAS_ODM=0
+[ -n "$ODM_NUM" ] && [ "$(get_part_field ODM 2)" -ge "$SYS_START" ] && HAS_ODM=1
+
+REQ_SECTORS=$(( (SYSTEM_MIB + VENDOR_MIB + CACHE_MIB) * SECTORS_PER_MIB ))
+if [ "$HAS_ODM" -eq 1 ] && [ "$ODM_MIB" -gt 0 ]; then
+    REQ_SECTORS=$((REQ_SECTORS + ODM_MIB * SECTORS_PER_MIB))
+fi
+
+# Add exact sector counts of preserved auxiliary partitions (OMR, CP_DEBUG, NAD_FW, NAD_REFER, optional HIDDEN)
+AUX_LIST="$TMP_DIR/repart_aux.tsv"
+: > "$AUX_LIST"
+while IFS="$(printf '\t')" read -r num start end code name; do
+    case "$name" in
+        OMR|CP_DEBUG|NAD_FW|NAD_REFER)
+            sz=$((end - start + 1))
+            REQ_SECTORS=$((REQ_SECTORS + sz))
+            printf '%s\t%s\t%s\t%s\n' "$num" "$sz" "$code" "$name" >> "$AUX_LIST"
+            ;;
+        HIDDEN)
+            if [ "$DROP_HIDDEN" -eq 0 ]; then
+                sz=$((end - start + 1))
+                REQ_SECTORS=$((REQ_SECTORS + sz))
+                printf '%s\t%s\t%s\t%s\n' "$num" "$sz" "$code" "$name" >> "$AUX_LIST"
+            fi
+            ;;
+    esac
+done < "$TARGET_PARTS"
+
+# Reserve alignment slack (up to 1 MiB per partition) + minimum USERDATA
+SLACK_SECTORS=$((16 * SECTORS_PER_MIB))
+MIN_DATA_SECTORS=$((MIN_DATA_MIB * SECTORS_PER_MIB))
+AVAIL_SECTORS=$((LAST_USABLE - SYS_START + 1))
+
+if [ "$((REQ_SECTORS + SLACK_SECTORS + MIN_DATA_SECTORS))" -gt "$AVAIL_SECTORS" ]; then
+    AVAIL_MIB=$((AVAIL_SECTORS / SECTORS_PER_MIB))
+    REQ_MIB=$((REQ_SECTORS / SECTORS_PER_MIB))
+    abort "Not enough space! Need ${REQ_MIB}M + ${MIN_DATA_MIB}M data, only ${AVAIL_MIB}M available."
+fi
+
+# Assign exact partition numbers: preserve existing numbers where present, fill lowest free slot for new VENDOR
+USED_NUMS=" "
+while IFS="$(printf '\t')" read -r num start end code name; do
+    [ "$start" -lt "$SYS_START" ] && USED_NUMS="${USED_NUMS}${num} "
+done < "$PARSED_FILE"
+
+alloc_num() {
+    # $1 = preferred num (may be empty)
+    pref="${1:-}"
+    if [ -n "$pref" ]; then
+        case "$USED_NUMS" in
+            *" $pref "*) ;;
+            *) USED_NUMS="${USED_NUMS}${pref} "; echo "$pref"; return ;;
+        esac
+    fi
+    n=1
+    while [ "$n" -le 128 ]; do
+        case "$USED_NUMS" in
+            *" $n "*) n=$((n + 1)) ;;
+            *) USED_NUMS="${USED_NUMS}${n} "; echo "$n"; return ;;
+        esac
+    done
+    abort "No free GPT partition slot!"
+}
+
+# Build plan in physical order: SYSTEM -> VENDOR -> CACHE -> (ODM) -> (aux...) -> USERDATA
+PLAN_FILE="$TMP_DIR/repart_plan.tsv"
+: > "$PLAN_FILE"
+
+# Reserve numbers for existing partitions first so a new VENDOR won't steal USERDATA/CACHE/etc.
+NEW_SYS_NUM="$(alloc_num "$SYS_NUM")"
+NEW_CACHE_NUM="$(alloc_num "$CACHE_NUM")"
+NEW_DATA_NUM="$(alloc_num "$DATA_NUM")"
+NEW_ODM_NUM=""
+if [ "$HAS_ODM" -eq 1 ] && [ "$ODM_MIB" -gt 0 ]; then
+    NEW_ODM_NUM="$(alloc_num "$ODM_NUM")"
+fi
+# Reserve preserved aux numbers
+AUX_PLANNED="$TMP_DIR/repart_aux_planned.tsv"
+: > "$AUX_PLANNED"
+while IFS="$(printf '\t')" read -r num sz code name; do
+    an="$(alloc_num "$num")"
+    printf '%s\t%s\t%s\t%s\n' "$an" "$sz" "$code" "$name" >> "$AUX_PLANNED"
+done < "$AUX_LIST"
+# Finally allocate VENDOR (uses its old number if it existed, else lowest free slot)
+NEW_VENDOR_NUM="$(alloc_num "${VENDOR_NUM:-}")"
+
+CUR="$(align_up "$SYS_START" "$SECTORS_PER_MIB")"
+
+add_plan() {
+    # $1=num $2=sectors $3=code $4=name $5=align_mib(1 or 0)
+    pnum="$1"; psz="$2"; pcode="$3"; pname="$4"; palign="$5"
+    if [ "$palign" -eq 1 ]; then
+        CUR="$(align_up "$CUR" "$SECTORS_PER_MIB")"
+    fi
+    pend=$((CUR + psz - 1))
+    printf '%s\t%s\t%s\t%s\t%s\n' "$pnum" "$CUR" "$pend" "$pcode" "$pname" >> "$PLAN_FILE"
+    CUR=$((pend + 1))
+}
+
+add_plan "$NEW_SYS_NUM" "$((SYSTEM_MIB * SECTORS_PER_MIB))" "$SYS_CODE" "SYSTEM" 1
+add_plan "$NEW_VENDOR_NUM" "$((VENDOR_MIB * SECTORS_PER_MIB))" "$SYS_CODE" "VENDOR" 1
+add_plan "$NEW_CACHE_NUM" "$((CACHE_MIB * SECTORS_PER_MIB))" "$SYS_CODE" "CACHE" 1
+if [ -n "$NEW_ODM_NUM" ]; then
+    ODM_CODE="$(get_part_field ODM 4)"
+    add_plan "$NEW_ODM_NUM" "$((ODM_MIB * SECTORS_PER_MIB))" "${ODM_CODE:-$SYS_CODE}" "ODM" 1
+fi
+while IFS="$(printf '\t')" read -r an sz code name; do
+    add_plan "$an" "$sz" "$code" "$name" 0
+done < "$AUX_PLANNED"
+
+# USERDATA gets everything remaining up to LAST_USABLE (1 MiB aligned start)
+DATA_START="$(align_up "$CUR" "$SECTORS_PER_MIB")"
+[ "$DATA_START" -lt "$LAST_USABLE" ] || abort "Calculated USERDATA start exceeds disk!"
+DATA_MIB=$(( (LAST_USABLE - DATA_START + 1) / SECTORS_PER_MIB ))
+[ "$DATA_MIB" -ge "$MIN_DATA_MIB" ] || abort "Calculated USERDATA (${DATA_MIB}M) below minimum (${MIN_DATA_MIB}M)!"
+printf '%s\t%s\t%s\t%s\t%s\n' "$NEW_DATA_NUM" "$DATA_START" "$LAST_USABLE" "$DATA_CODE" "USERDATA" >> "$PLAN_FILE"
+
+ui_print " "
+ui_print "- Planned GPT layout:"
+while IFS="$(printf '\t')" read -r pnum pstart pend pcode pname; do
+    pmib=$(( (pend - pstart + 1) / SECTORS_PER_MIB ))
+    ui_print "  #$pnum $pname: ${pstart}-${pend} (~${pmib} MiB)"
+done < "$PLAN_FILE"
+
+# Build single atomic sgdisk command arguments
+CMD_ARGS=""
+while IFS="$(printf '\t')" read -r num start end code name; do
+    CMD_ARGS="$CMD_ARGS --delete=$num"
+done < "$TARGET_PARTS"
+
+while IFS="$(printf '\t')" read -r pnum pstart pend pcode pname; do
+    CMD_ARGS="$CMD_ARGS --new=${pnum}:${pstart}:${pend} --typecode=${pnum}:${pcode} --change-name=${pnum}:${pname}"
+done < "$PLAN_FILE"
+
+if [ "$DRY_RUN" -eq 1 ]; then
+    set_progress 1.0
+    ui_print " "
+    ui_print "[DRY_RUN=1] No changes written to $DISK."
+    ui_print "Command would be: $SGDISK $CMD_ARGS $DISK"
+    exit 0
+fi
+
+# 7. Unmount target partitions before backup/write
+set_progress 0.35
+ui_print " "
+ui_print "- Unmounting partitions..."
+for mp in /system /system_root /vendor /cache /data /odm /preload /hidden /omr; do
+    umount "$mp" >/dev/null 2>&1 || true
+done
+
+# 8. Backup original GPT BEFORE touching disk
+set_progress 0.50
+TS="$(date +%Y%m%d_%H%M%S 2>/dev/null || echo backup)"
+BACKUP="$TMP_DIR/gpt_backup_${TS}.bin"
+ui_print "- Backing up GPT to $BACKUP..."
+"$SGDISK" --backup="$BACKUP" "$DISK" >/dev/null 2>&1 || abort "GPT backup failed! Aborting before any write."
+[ -s "$BACKUP" ] || abort "GPT backup file is empty! Aborting before any write."
+
+# Also save copy to external SD / internal storage if mounted
+for bdir in /external_sd /sdcard1 /sdcard; do
+    if [ -d "$bdir" ] && [ -w "$bdir" ]; then
+        cp -f "$BACKUP" "${bdir}/exynos7870_gpt_backup_${TS}.bin" 2>/dev/null && \
+            ui_print "  Saved copy: ${bdir}/exynos7870_gpt_backup_${TS}.bin" || true
+    fi
+done
+
+# 9. Apply all GPT deletes + creates in ONE atomic sgdisk invocation!
+set_progress 0.70
+ui_print "- Applying new GPT layout (single atomic sgdisk call)..."
+# shellcheck disable=SC2086
+if ! "$SGDISK" $CMD_ARGS "$DISK"; then
+    ui_print "[ERROR] sgdisk failed! Attempting automatic GPT restore..."
+    "$SGDISK" --load-backup="$BACKUP" "$DISK" || ui_print "[CRITICAL] Auto-restore failed! Backup is at $BACKUP"
+    abort "GPT write failed; restored original GPT from backup."
+fi
+
+# 10. Verify resulting GPT
+set_progress 0.85
+if ! "$SGDISK" --verify "$DISK" >$TMP_DIR/repart_verify.txt 2>&1; then
+    ui_print "[ERROR] GPT verification failed! Restoring original GPT..."
+    "$SGDISK" --load-backup="$BACKUP" "$DISK" || true
+    abort "GPT verify failed; restored original GPT from backup."
+fi
+
+if command -v blockdev >/dev/null 2>&1; then
+    blockdev --rereadpt "$DISK" >/dev/null 2>&1 || true
+fi
+
+# Format ODM only if this device actually has an ODM partition in the new layout
+if [ -n "$NEW_ODM_NUM" ] && command -v mke2fs >/dev/null 2>&1; then
+    ODM_DEV="${BY_NAME}/ODM"
+    if [ -e "$ODM_DEV" ]; then
+        ui_print "- Formatting ODM ($ODM_DEV)..."
+        mke2fs -t ext4 -F "$ODM_DEV" >/dev/null 2>&1 || ui_print "  (warning: ODM format skipped/failed; format in Wipe menu)"
+    fi
+fi
+
+set_progress 1.0
+ui_print " "
+ui_print "========================================="
+ui_print " SUCCESS! New GPT verified cleanly."
+ui_print " IMPORTANT: Wipe System, Vendor, Cache"
+ui_print " and Format Data after reboot!"
+ui_print " Backup: $BACKUP"
+ui_print "========================================="
+ui_print "Rebooting to recovery in 5 seconds..."
+if [ "${REPART_NO_REBOOT:-0}" != "1" ]; then
+    sleep 5
+    reboot recovery
+fi
+exit 0

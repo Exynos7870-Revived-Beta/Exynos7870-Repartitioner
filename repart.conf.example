@@ -1,0 +1,8 @@
+# Optional: place as "repart.conf" next to the zip (or /sdcard/repart.conf)
+# SYSTEM_MIB=4096
+# VENDOR_MIB=512
+# CACHE_MIB=64
+# ODM_MIB=128
+# DROP_HIDDEN=1
+# MIN_DATA_MIB=1024
+# DRY_RUN=1
