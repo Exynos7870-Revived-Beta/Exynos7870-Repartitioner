@@ -69,7 +69,7 @@ Set `DRY_RUN=1` first to print the exact planned GPT layout and `sgdisk` command
 ## Usage
 
 1. Boot into TWRP / OrangeFox / PBRP 12.1 (or legacy TWRP 3.x).
-2. Flash `Exynos7870_Safe_Repartitioner_v2.0.1.zip` (optionally with `repart.conf` set to `DRY_RUN=1` first).
+2. Flash `Exynos7870_Safe_Repartitioner_v2.0.2.zip` (optionally with `repart.conf` set to `DRY_RUN=1` first).
 3. Wait for automatic reboot back into recovery.
 4. Wipe **System**, **Vendor**, **Cache**, and **Format Data** before installing your ROM.
 
@@ -80,7 +80,7 @@ Either restore the saved GPT backup (`sgdisk --load-backup=/external_sd/exynos78
 ## Building the Zip
 
 ```bash
-zip -r9 Exynos7870_Safe_Repartitioner_v2.0.1.zip META-INF/
+zip -r9 Exynos7870_Safe_Repartitioner_v2.0.2.zip META-INF/
 ```
 
 Ensure `META-INF/com/google/android/update-binary` keeps executable permissions (`0755`).

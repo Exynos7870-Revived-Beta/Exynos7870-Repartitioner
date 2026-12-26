@@ -1,5 +1,5 @@
 #!/sbin/sh
-# Exynos 7870 Universal Safe Repartitioner v2.0.1
+# Exynos 7870 Universal Safe Repartitioner v2.0.2
 # Pure-shell recovery installer (Android 12.1+ & legacy TWRP compatible)
 # No bundled PIE/Android-28 linker64 binary; uses recovery's own sgdisk.
 
@@ -35,7 +35,7 @@ set_progress() {
 export PATH
 
 ui_print "========================================="
-ui_print " Exynos 7870 Safe Repartitioner v2.0.1"
+ui_print " Exynos 7870 Safe Repartitioner v2.0.2"
 ui_print " (Exynos7870-Revived-Beta)"
 ui_print "========================================="
 set_progress 0.05
@@ -105,8 +105,30 @@ GPT_OUT="$("$SGDISK" --print "$DISK" 2>&1)" || abort "sgdisk --print failed: $GP
 printf '%s\n' "$GPT_OUT" > $TMP_DIR/repart_gpt_before.txt
 
 # Extract logical sector size and total/usable sectors
-SEC_SIZE="$(printf '%s\n' "$GPT_OUT" | awk '/Sector size \(logical\):|Logical sector size:/ {for(i=1;i<=NF;i++) if($i~/^[0-9]+$/){print $i; exit}}')"
-[ -n "$SEC_SIZE" ] || abort "Could not parse logical sector size from sgdisk output!"
+# Handles: "Sector size (logical/physical): 512/512 bytes", "Sector size (logical): 512 bytes", "Logical sector size: 512 bytes"
+SEC_SIZE="$(printf '%s\n' "$GPT_OUT" | awk '
+    /Sector size \(logical\/physical\):/ {
+        if (match($0, /[0-9]+\/[0-9]+/)) {
+            s = substr($0, RSTART, RLENGTH)
+            sub(/\/.*/, "", s)
+            print s
+            exit
+        }
+    }
+    /Sector size \(logical\):|Logical sector size:/ {
+        for (i = 1; i <= NF; i++) {
+            if ($i ~ /^[0-9]+$/) { print $i; exit }
+        }
+    }
+')"
+if [ -z "$SEC_SIZE" ] && command -v basename >/dev/null 2>&1; then
+    SYSFS_LBS="/sys/block/$(basename "$DISK")/queue/logical_block_size"
+    [ -r "$SYSFS_LBS" ] && SEC_SIZE="$(cat "$SYSFS_LBS" 2>/dev/null || true)"
+fi
+case "$SEC_SIZE" in
+    ''|*[!0-9]*) abort "Could not parse logical sector size from sgdisk output!" ;;
+esac
+[ "$SEC_SIZE" -gt 0 ] || abort "Invalid logical sector size: $SEC_SIZE"
 
 TOTAL_SECTORS="$(printf '%s\n' "$GPT_OUT" | awk '/^Disk .* sectors/ {for(i=2;i<=NF;i++) if($i ~ /^sectors/){v=$(i-1); gsub(/[^0-9]/,"",v); print v; exit}}')"
 LAST_USABLE="$(printf '%s\n' "$GPT_OUT" | awk '/last usable sector is/ {for(i=4;i<=NF;i++) if($(i-3)=="last" && $(i-2)=="usable" && $(i-1)=="sector" && $i=="is"){v=$(i+1); gsub(/[^0-9]/,"",v); print v; exit}}')"
