@@ -1,5 +1,5 @@
-#!/system/bin/sh
-# Exynos 7870 Universal Safe Repartitioner v2.0
+#!/sbin/sh
+# Exynos 7870 Universal Safe Repartitioner v2.0.1
 # Pure-shell recovery installer (Android 12.1+ & legacy TWRP compatible)
 # No bundled PIE/Android-28 linker64 binary; uses recovery's own sgdisk.
 
@@ -11,10 +11,9 @@ ZIPFILE="${3:-}"
 
 ui_print() {
     if [ -n "$OUTFD" ] && [ -e "/proc/self/fd/$OUTFD" ]; then
-        echo "ui_print $1" >&"$OUTFD"
-        echo "ui_print" >&"$OUTFD"
+        printf 'ui_print %s\nui_print\n' "$1" >> "/proc/self/fd/$OUTFD"
     else
-        echo "$1"
+        printf '%s\n' "$1"
     fi
 }
 
@@ -27,7 +26,7 @@ abort() {
 
 set_progress() {
     if [ -n "$OUTFD" ] && [ -e "/proc/self/fd/$OUTFD" ]; then
-        echo "set_progress $1" >&"$OUTFD"
+        printf 'set_progress %s\n' "$1" >> "/proc/self/fd/$OUTFD"
     fi
 }
 
@@ -36,17 +35,21 @@ set_progress() {
 export PATH
 
 ui_print "========================================="
-ui_print " Exynos 7870 Safe Repartitioner v2.0"
+ui_print " Exynos 7870 Safe Repartitioner v2.0.1"
 ui_print " (Exynos7870-Revived-Beta)"
 ui_print "========================================="
 set_progress 0.05
 
-# 1. Locate recovery's own sgdisk (no mismatched /sbin/linker64 binary)
+# 1. Locate required tools & recovery's own sgdisk (no mismatched linker64 binary)
+command -v awk >/dev/null 2>&1 || abort "Required tool 'awk' not found in recovery!"
+command -v tr >/dev/null 2>&1 || abort "Required tool 'tr' not found in recovery!"
 SGDISK="$(command -v sgdisk 2>/dev/null || true)"
 [ -n "$SGDISK" ] || [ ! -x /system/bin/sgdisk ] || SGDISK=/system/bin/sgdisk
 [ -n "$SGDISK" ] || [ ! -x /sbin/sgdisk ] || SGDISK=/sbin/sgdisk
 [ -n "$SGDISK" ] || abort "Recovery sgdisk binary not found!"
-"$SGDISK" --version >/dev/null 2>&1 || abort "Found sgdisk ($SGDISK) failed to execute!"
+if ! "$SGDISK" --version >/dev/null 2>&1 && ! "$SGDISK" --help >/dev/null 2>&1; then
+    abort "Found sgdisk ($SGDISK) failed to execute!"
+fi
 ui_print "- Using sgdisk: $SGDISK"
 TMP_DIR="${REPART_TMP:-/tmp}"
 [ -d "$TMP_DIR" ] && [ -w "$TMP_DIR" ] || TMP_DIR="${TMPDIR:-.}"
@@ -378,9 +381,9 @@ ui_print "- Backing up GPT to $BACKUP..."
 "$SGDISK" --backup="$BACKUP" "$DISK" >/dev/null 2>&1 || abort "GPT backup failed! Aborting before any write."
 [ -s "$BACKUP" ] || abort "GPT backup file is empty! Aborting before any write."
 
-# Also save copy to external SD / internal storage if mounted
+# Also save copy to mounted external SD / internal storage
 for bdir in /external_sd /sdcard1 /sdcard; do
-    if [ -d "$bdir" ] && [ -w "$bdir" ]; then
+    if [ -d "$bdir" ] && [ -w "$bdir" ] && grep -q " $bdir " /proc/mounts 2>/dev/null; then
         cp -f "$BACKUP" "${bdir}/exynos7870_gpt_backup_${TS}.bin" 2>/dev/null && \
             ui_print "  Saved copy: ${bdir}/exynos7870_gpt_backup_${TS}.bin" || true
     fi
